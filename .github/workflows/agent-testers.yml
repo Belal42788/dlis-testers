@@ -524,6 +524,12 @@ jobs:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN || github.token }}
         run: bash scripts/bug_report.sh
 
+      # Local change: the brief (with a test login) comes from a repo secret, so nothing sensitive is committed to this public repo.
+      - name: Private brief from secret
+        env: { BRIEF_EXTRA: "${{ secrets.BRIEF_EXTRA }}" }
+        run: |
+          { cat AGENT_BRIEF.md; printf '\n\n'; printf '%s\n' "$BRIEF_EXTRA"; } > briefs/_private.md
+
       # Hosts of block_hosts are blocked inside the browser (scripts/web/browser.py):
       # the tester is told where a link to one of them would have gone.
       - name: Browser + agent
