@@ -192,7 +192,7 @@
     "id": "amelie",
     "platform": "web",
     "profile": "Night nurse, 34, reads French, browses in dark mode with one hand.",
-    "goal": "Understand the main offer and compare the options before deciding.",
+    "goal": "Sign in to the parents portal with the account you were given, then check that your child's grades, files, the week plan and the messages with teachers all load and read correctly.",
     "locale": "fr-FR",
     "geo": [45.764, 4.8357],
     "device": {"name": "Pixel 7, Chrome (Chromium)", "emulate": "Pixel 7", "theme": "dark"}
