@@ -23,6 +23,9 @@ if [ -n "${LLM_BASE_URL:-}" ]; then
       return 1 ;;
   esac
   export ANTHROPIC_BASE_URL="${LLM_BASE_URL%/}" ANTHROPIC_AUTH_TOKEN="$LLM_API_KEY" ANTHROPIC_API_KEY=""
+  # Claude Code marks prompts for caching; Gemini's free tier allows no cached content (limit 0),
+  # so with another provider behind ANTHROPIC_BASE_URL it must not ask for caching at all.
+  export DISABLE_PROMPT_CACHING=1 FORCE_PROMPT_CACHING_5M=0
   unset CLAUDE_CODE_OAUTH_TOKEN
   # Claude Code also sends small background requests (titles, summaries) to its
   # "haiku" slot: the provider only knows MODEL, so every slot uses it

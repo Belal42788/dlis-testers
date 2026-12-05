@@ -533,6 +533,31 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           python3 -m pip install -q "litellm[proxy]"
+          # Local change: Claude Code marks prompts for caching; litellm turns that into Gemini's
+          # explicit context cache, which the free tier refuses (0 storage tokens allowed). This
+          # hook removes the marker inside the proxy, so the request never asks Gemini to cache.
+          cat > "$RUNNER_TEMP/strip_cache.py" <<'PYC'
+          from litellm.integrations.custom_logger import CustomLogger
+
+
+          class StripCacheControl(CustomLogger):
+              def _strip(self, obj):
+                  if isinstance(obj, dict):
+                      obj.pop("cache_control", None)
+                      for value in obj.values():
+                          self._strip(value)
+                  elif isinstance(obj, list):
+                      for value in obj:
+                          self._strip(value)
+
+              async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+                  self._strip(data.get("messages"))
+                  self._strip(data.get("system"))
+                  return data
+
+
+          proxy_handler_instance = StripCacheControl()
+          PYC
           cat > "$RUNNER_TEMP/litellm.yaml" <<'YAML'
           model_list:
             - model_name: gemini-3.5-flash-lite
@@ -545,12 +570,14 @@ jobs:
                 api_key: os.environ/GEMINI_API_KEY
           litellm_settings:
             drop_params: true
-            num_retries: 6
+            num_retries: 3
             request_timeout: 600
+            callbacks: strip_cache.proxy_handler_instance
+            fallbacks: [{"gemini-3.5-flash-lite": ["gemini-3.1-flash-lite"]}]
           general_settings:
             dangerously_permit_weak_or_unset_master_key: true
           YAML
-          nohup litellm --config "$RUNNER_TEMP/litellm.yaml" --port 4000 --host 127.0.0.1 > "$RUNNER_TEMP/litellm.log" 2>&1 &
+          PYTHONPATH="$RUNNER_TEMP" nohup litellm --config "$RUNNER_TEMP/litellm.yaml" --port 4000 --host 127.0.0.1 > "$RUNNER_TEMP/litellm.log" 2>&1 &
           ok=0
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:4000/health/liveliness >/dev/null && { ok=1; break; }; sleep 2; done
           [ "$ok" = "1" ] || { echo "::error::model shim did not start"; tail -50 "$RUNNER_TEMP/litellm.log"; exit 1; }
@@ -558,17 +585,30 @@ jobs:
           python3 - <<'PY'
           import base64, json
           png = "iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4CAIAAABD1OhwAAADsUlEQVR4nO3dsWpUQRiG4W+DFoJFGhvB3tIbEL0BESEqWngFFpZegDdhoWivViJoI4L3IAi2NhIIJI3VWoRdDrpZ1nNmzvz/N+9TRYm7M8nLv5MlnrNYLpcCXOy1XgBQEkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDyrnWC9jBYrHTp/GfIxE36B0jPuufEHevggU9ouPtj0PZnYkRdKmOtzwyZfehddD1Ut74RGTtrl3Qs6X875OSta9Gb9s1qTnIs6Om2Sd0kJgY1abmndBBal6Lth5MNmPQMeuJuSqMNcuRI3g0AY4fwb9C8xv93ag/obN8r7KsE1tVDjpXJblWi01qBp2xj4xrxgC/Pgor1YLOO+ryrhy1gs7eRPb1d6xC0B41eOyiP5yhYaV00E6DzWkv3SgatF8Bfjtyx5EDVsoF7TrMXPdligkNK4WC9h5j3rvzwoSGFYKGlRJB9/CK3MMeLTChYYWgYWVy0P28Fvez08yY0LDSPugP0oXVxy+l69I16VPDBSGzxhdrPJaeSeclSb+k19IX6bt0R/rWdmXIadqEnnysfCo9WS3iUHos7UlXpMOJj1sJx+jwWh45vko/pXurP16V7kqS3ki3mi0KuS2WU64YNGFi/ZZuSO+ky9K+dLT6+x/SbemzdGn8smqqc4ElRv9fAl856QxvpWPpoXRTOpEeSZJOpPvSi7A1I7xmE3poXzqSltKBdCA9KPKglTChZzH6y9z6lhQDr6SP0qH0XLoovW+9HmQUYkJnwoSeRb4zNFADQcMKQcMKQcMKQcMKQcPKtKB7u89fb/tNiAkNKwQNKwQNK5OD7udY2c9OM2NCwwpBw0qJoHt4Le5hjxaY0LBC0LBSKGjvV2Tv3XlhQsNKuaBdx5jrvkwxoWGlaNB+w8xvR+5KT2inApz20g2OHLBSIWiPweaxi/7UmdDZa8i+/o5VO3LkbSLvysEZGmZqBp1x1GVcMwYqT+hcfeRaLTapf+TIUkmWdWKraZfT/b+ninrJWFI2MuMPhTG7ibkqjDXvuxzR6om2Hkw2+y0pThtqfvwgZVON3odu2xM1+2p306Amo5qU3bW+C9ZsWZNyH1oHfWpdW/Gy6bgzMYJeK1U2HfcqWNBrwyJ3jJuIETfoIUrFzvj1UVghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFj5A4KGqju/V3O6AAAAAElFTkSuQmCC"
+          image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}
           body = {"model": "gemini-3.5-flash-lite", "max_tokens": 64,
                   "messages": [{"role": "user", "content": [
-                      {"type": "text", "text": "What color is the shape? One word."},
-                      {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]}
+                      {"type": "text", "text": "What color is the shape? One word."}, image]}]}
           open("/tmp/proof_body.json", "w").write(json.dumps(body))
+          # The same request carrying cache_control blocks, which Claude Code adds and the proxy strips.
+          # Gemini's free tier allows 0 cached-content tokens, so an unstripped request answers 429.
+          cached = {"model": "gemini-3.5-flash-lite", "max_tokens": 64,
+                    "system": [{"type": "text", "text": "You are a careful UI tester. " * 40,
+                                "cache_control": {"type": "ephemeral"}}],
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "What color is the shape? One word.",
+                         "cache_control": {"type": "ephemeral"}}, image]}]}
+          open("/tmp/proof_cache.json", "w").write(json.dumps(cached))
           PY
           code=$(curl -s -o "$RUNNER_TEMP/proof.json" -w '%{http_code}' -X POST http://127.0.0.1:4000/v1/messages \
             -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -d @/tmp/proof_body.json)
           echo "proof status: $code"
           [ "$code" = "200" ] || { echo "::error::image proof failed ($code)"; cat "$RUNNER_TEMP/proof.json"; tail -30 "$RUNNER_TEMP/litellm.log"; exit 1; }
           python3 -c "import json;d=json.load(open('$RUNNER_TEMP/proof.json'));print('proof reply:', ''.join(c.get('text','') for c in d.get('content',[]) if isinstance(c,dict))[:120])"
+          ccode=$(curl -s -o "$RUNNER_TEMP/proof_cache.json" -w '%{http_code}' -X POST http://127.0.0.1:4000/v1/messages \
+            -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -d @/tmp/proof_cache.json)
+          echo "cache_control probe: $ccode"
+          [ "$ccode" = "200" ] || echo "::warning::cache_control probe returned $ccode: $(head -c 300 "$RUNNER_TEMP/proof_cache.json")"
 
       # Local change: the brief (with a test login) comes from a repo secret, so nothing sensitive is committed to this public repo.
       - name: Private brief from secret
