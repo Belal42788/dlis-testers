@@ -62,6 +62,9 @@ on:
       llm_base_url:
         description: "Optional: any Anthropic-compatible API instead of Claude (OpenRouter, DeepSeek, Kimi, GLM...), key in the LLM_API_KEY secret. Quality depends on how well the model reads screenshots and reasons: docs/cheaper-models.md"
         default: ""
+      llm_key_secret:
+        description: "Optional: name of the repo secret holding the key for llm_base_url (LLM_API_KEY, ZAI_API_KEY, ...)"
+        default: "LLM_API_KEY"
       block_hosts:
         description: Hosts the app must not reach during tests (analytics, ads), space-separated
         default: "app.posthog.com eu.i.posthog.com us.i.posthog.com graph.facebook.com api.mixpanel.com api2.amplitude.com"
@@ -340,7 +343,7 @@ jobs:
           BRIEF: ${{ inputs.bug_report != '' && inputs.brief == 'AGENT_BRIEF.md' && 'briefs/reproduce.md' || inputs.brief }}
           MODEL: ${{ inputs.model }}
           LLM_BASE_URL: ${{ inputs.llm_base_url }}
-          LLM_API_KEY: ${{ (inputs.replay_traces == '' || inputs.repair != '') && secrets.LLM_API_KEY || '' }}
+          LLM_API_KEY: ${{ (inputs.replay_traces == '' || inputs.repair != '') && (inputs.llm_key_secret == 'ZAI_API_KEY' && secrets.ZAI_API_KEY || inputs.llm_key_secret == 'GEMINI_API_KEY' && secrets.GEMINI_API_KEY || secrets.LLM_API_KEY) || '' }}
           BLOCK_HOSTS: ${{ inputs.block_hosts }}
           RECORD_VIDEO: ${{ inputs.record_video }}
           REPLAY_PATH: ${{ inputs.replay_path }}
@@ -468,7 +471,7 @@ jobs:
           BRIEF: ${{ inputs.bug_report != '' && inputs.brief == 'AGENT_BRIEF.md' && 'briefs/reproduce.md' || inputs.brief }}
           MODEL: ${{ inputs.model }}
           LLM_BASE_URL: ${{ inputs.llm_base_url }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_API_KEY: ${{ inputs.llm_key_secret == 'ZAI_API_KEY' && secrets.ZAI_API_KEY || secrets.LLM_API_KEY }}
           BLOCK_HOSTS: ${{ inputs.block_hosts }}
           RECORD_VIDEO: ${{ inputs.record_video }}
         run: bash scripts/ios/run_agent.sh
@@ -524,6 +527,52 @@ jobs:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN || github.token }}
         run: bash scripts/bug_report.sh
 
+      # Local change: Claude Code speaks the Anthropic Messages API, Gemini speaks OpenAI's.
+      # This starts a proxy on 127.0.0.1 that translates between them, proves it with one
+      # image request, and only then lets the agent step run (docs/cheaper-models.md).
+      - name: Model shim (Anthropic Messages to Gemini, local proxy)
+        if: inputs.llm_base_url == 'http://127.0.0.1:4000'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 -m pip install -q "litellm[proxy]"
+          cat > "$RUNNER_TEMP/litellm.yaml" <<'YAML'
+          model_list:
+            - model_name: gemini-3.5-flash-lite
+              litellm_params:
+                model: gemini/gemini-3.5-flash-lite
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-3.1-flash-lite
+              litellm_params:
+                model: gemini/gemini-3.1-flash-lite
+                api_key: os.environ/GEMINI_API_KEY
+          litellm_settings:
+            drop_params: true
+            num_retries: 6
+            request_timeout: 600
+          general_settings:
+            dangerously_permit_weak_or_unset_master_key: true
+          YAML
+          nohup litellm --config "$RUNNER_TEMP/litellm.yaml" --port 4000 --host 127.0.0.1 > "$RUNNER_TEMP/litellm.log" 2>&1 &
+          ok=0
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:4000/health/liveliness >/dev/null && { ok=1; break; }; sleep 2; done
+          [ "$ok" = "1" ] || { echo "::error::model shim did not start"; tail -50 "$RUNNER_TEMP/litellm.log"; exit 1; }
+          # Proof before the agent starts: one image through the Anthropic Messages API.
+          python3 - <<'PY'
+          import base64, json
+          png = "iVBORw0KGgoAAAANSUhEUgAAAPAAAAB4CAIAAABD1OhwAAADsUlEQVR4nO3dsWpUQRiG4W+DFoJFGhvB3tIbEL0BESEqWngFFpZegDdhoWivViJoI4L3IAi2NhIIJI3VWoRdDrpZ1nNmzvz/N+9TRYm7M8nLv5MlnrNYLpcCXOy1XgBQEkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDCkHDyrnWC9jBYrHTp/GfIxE36B0jPuufEHevggU9ouPtj0PZnYkRdKmOtzwyZfehddD1Ut74RGTtrl3Qs6X875OSta9Gb9s1qTnIs6Om2Sd0kJgY1abmndBBal6Lth5MNmPQMeuJuSqMNcuRI3g0AY4fwb9C8xv93ag/obN8r7KsE1tVDjpXJblWi01qBp2xj4xrxgC/Pgor1YLOO+ryrhy1gs7eRPb1d6xC0B41eOyiP5yhYaV00E6DzWkv3SgatF8Bfjtyx5EDVsoF7TrMXPdligkNK4WC9h5j3rvzwoSGFYKGlRJB9/CK3MMeLTChYYWgYWVy0P28Fvez08yY0LDSPugP0oXVxy+l69I16VPDBSGzxhdrPJaeSeclSb+k19IX6bt0R/rWdmXIadqEnnysfCo9WS3iUHos7UlXpMOJj1sJx+jwWh45vko/pXurP16V7kqS3ki3mi0KuS2WU64YNGFi/ZZuSO+ky9K+dLT6+x/SbemzdGn8smqqc4ElRv9fAl856QxvpWPpoXRTOpEeSZJOpPvSi7A1I7xmE3poXzqSltKBdCA9KPKglTChZzH6y9z6lhQDr6SP0qH0XLoovW+9HmQUYkJnwoSeRb4zNFADQcMKQcMKQcMKQcMKQcPKtKB7u89fb/tNiAkNKwQNKwQNK5OD7udY2c9OM2NCwwpBw0qJoHt4Le5hjxaY0LBC0LBSKGjvV2Tv3XlhQsNKuaBdx5jrvkwxoWGlaNB+w8xvR+5KT2inApz20g2OHLBSIWiPweaxi/7UmdDZa8i+/o5VO3LkbSLvysEZGmZqBp1x1GVcMwYqT+hcfeRaLTapf+TIUkmWdWKraZfT/b+ninrJWFI2MuMPhTG7ibkqjDXvuxzR6om2Hkw2+y0pThtqfvwgZVON3odu2xM1+2p306Amo5qU3bW+C9ZsWZNyH1oHfWpdW/Gy6bgzMYJeK1U2HfcqWNBrwyJ3jJuIETfoIUrFzvj1UVghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFghaFj5A4KGqju/V3O6AAAAAElFTkSuQmCC"
+          body = {"model": "gemini-3.5-flash-lite", "max_tokens": 64,
+                  "messages": [{"role": "user", "content": [
+                      {"type": "text", "text": "What color is the shape? One word."},
+                      {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]}
+          open("/tmp/proof_body.json", "w").write(json.dumps(body))
+          PY
+          code=$(curl -s -o "$RUNNER_TEMP/proof.json" -w '%{http_code}' -X POST http://127.0.0.1:4000/v1/messages \
+            -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -d @/tmp/proof_body.json)
+          echo "proof status: $code"
+          [ "$code" = "200" ] || { echo "::error::image proof failed ($code)"; cat "$RUNNER_TEMP/proof.json"; tail -30 "$RUNNER_TEMP/litellm.log"; exit 1; }
+          python3 -c "import json;d=json.load(open('$RUNNER_TEMP/proof.json'));print('proof reply:', ''.join(c.get('text','') for c in d.get('content',[]) if isinstance(c,dict))[:120])"
+
       # Local change: the brief (with a test login) comes from a repo secret, so nothing sensitive is committed to this public repo.
       - name: Private brief from secret
         env: { BRIEF_EXTRA: "${{ secrets.BRIEF_EXTRA }}" }
@@ -549,7 +598,7 @@ jobs:
           BRIEF: ${{ inputs.bug_report != '' && inputs.brief == 'AGENT_BRIEF.md' && 'briefs/reproduce.md' || inputs.brief }}
           MODEL: ${{ inputs.model }}
           LLM_BASE_URL: ${{ inputs.llm_base_url }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_API_KEY: ${{ inputs.llm_key_secret == 'ZAI_API_KEY' && secrets.ZAI_API_KEY || secrets.LLM_API_KEY }}
           BLOCK_HOSTS: ${{ inputs.block_hosts }}
           RECORD_VIDEO: ${{ inputs.record_video }}
         run: bash scripts/web/run_agent.sh
